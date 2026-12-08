@@ -1,10 +1,13 @@
 """Voice state management for Scribe's Assistant.
 
 Handles auto-disconnect when the bot is left alone in a voice channel,
-implementing the idle timeout feature.
+implementing the idle timeout feature, and stale-key recovery when DAVE
+encryption keys become invalid after a voice reconnect.
 """
 
 import asyncio
+import logging
+import time
 from datetime import datetime, timezone
 
 import discord
@@ -15,6 +18,8 @@ from shared.database import STATUS_RECORDING
 
 # Track idle check tasks per guild
 _idle_tasks: dict[int, asyncio.Task] = {}
+
+logger = logging.getLogger("scribes.voice")
 
 
 async def on_voice_state_update(
@@ -152,3 +157,162 @@ async def _idle_timeout(bot, guild, voice_client):
         pass
     finally:
         _idle_tasks.pop(guild.id, None)
+
+
+async def recover_from_stale_keys(bot: commands.Bot) -> None:
+    """Recover from stale DAVE keys by disconnecting and reconnecting.
+    
+    When DAVE/MLS keys become stale after a voice reconnect, audio packets
+    cannot be decrypted.  This handler:
+    1. Stops recording (preserving audio captured so far)
+    2. Disconnects from the voice channel
+    3. Reconnects to the same channel
+    4. Waits for a fresh DAVE handshake
+    5. Restarts recording
+    
+    The session continues — audio captured before the stale keys is preserved,
+    and recording resumes after the reconnect.  There will be a gap in the
+    audio (typically 2-5 seconds) during the reconnect.
+    """
+    guild_id = None
+    session_id = None
+    voice_channel = None
+    
+    try:
+        # Find the active session
+        active = bot.db.get_any_active_session()
+        if not active:
+            logger.warning("Stale-key recovery: no active session found")
+            return
+        
+        session_id = active["id"]
+        guild_id = int(active["discord_guild_id"])
+        guild = bot.get_guild(guild_id)
+        
+        if not guild or not guild.voice_client:
+            logger.warning(f"Stale-key recovery: no voice client for guild {guild_id}")
+            return
+        
+        voice_client = guild.voice_client
+        if not voice_client.is_connected():
+            logger.warning(f"Stale-key recovery: voice client not connected")
+            return
+        
+        voice_channel = voice_client.channel
+        logger.info(
+            f"Session {session_id}: stale keys detected, initiating recovery "
+            f"(channel: {voice_channel.name})"
+        )
+        
+        # Notify the channel that we're recovering
+        channel_id = int(active["discord_channel_id"])
+        channel = bot.get_channel(channel_id)
+        if channel:
+            await channel.send(
+                f"⚠️ Voice encryption issue detected in session `{session_id}`. "
+                f"Reconnecting to refresh encryption keys... (recording will resume in a few seconds)"
+            )
+        
+        # Stop recording — this triggers the recording callback which writes
+        # audio files to disk.  We need to wait for it to finish before
+        # disconnecting.
+        if voice_client.is_recording():
+            voice_client.stop_recording()
+        
+        # Wait for the recording callback to finish
+        recording_future = getattr(bot, "_recording_futures", {}).pop(guild_id, None)
+        if recording_future is not None:
+            try:
+                audio_count = await asyncio.wait_for(
+                    asyncio.shield(recording_future), timeout=30.0
+                )
+                logger.info(
+                    f"Session {session_id}: recording callback completed "
+                    f"({audio_count} files saved)"
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"Session {session_id}: recording callback timed out after 30s"
+                )
+            except Exception as e:
+                logger.error(
+                    f"Session {session_id}: recording callback failed: {e}"
+                )
+        
+        # Disconnect from voice
+        logger.info(f"Session {session_id}: disconnecting from voice channel")
+        await voice_client.disconnect()
+        await asyncio.sleep(1)  # Brief pause before reconnect
+        
+        # Reconnect to the same voice channel
+        logger.info(f"Session {session_id}: reconnecting to {voice_channel.name}")
+        new_vc = await voice_channel.connect()
+        
+        # Wait for DAVE handshake (same logic as /start)
+        DAVE_WAIT_TIMEOUT = 15
+        DAVE_POLL_INTERVAL = 0.25
+        
+        dave_session = new_vc._connection.dave_session
+        if dave_session is not None:
+            logger.info(
+                f"Session {session_id}: waiting for DAVE handshake..."
+            )
+            elapsed = 0.0
+            while not dave_session.ready:
+                if elapsed >= DAVE_WAIT_TIMEOUT:
+                    logger.error(
+                        f"Session {session_id}: DAVE handshake failed after "
+                        f"{DAVE_WAIT_TIMEOUT}s — recovery aborted"
+                    )
+                    if channel:
+                        await channel.send(
+                            f"❌ Voice reconnection failed for session `{session_id}`. "
+                            f"DAVE handshake did not complete. "
+                            f"Use `/stop` to end the session, then `/start` to try again."
+                        )
+                    await new_vc.disconnect(force=True)
+                    return
+                await asyncio.sleep(DAVE_POLL_INTERVAL)
+                elapsed += DAVE_POLL_INTERVAL
+            
+            logger.info(
+                f"Session {session_id}: DAVE handshake completed after {elapsed:.1f}s"
+            )
+        
+        # Restart recording with a new sink
+        from bot.commands import make_recording_after_callback
+        from bot.timestamped_sink import TimestampedWaveSink
+        
+        recording_start = time.monotonic()
+        sink = TimestampedWaveSink(recording_start=recording_start)
+        after_cb, recording_done = make_recording_after_callback(
+            bot, session_id, str(guild_id), str(channel_id), sink
+        )
+        new_vc.start_recording(sink, after_cb, None)
+        
+        # Store the new recording future
+        if not hasattr(bot, "_recording_futures"):
+            bot._recording_futures = {}
+        bot._recording_futures[guild_id] = recording_done
+        
+        logger.info(f"Session {session_id}: recording resumed after recovery")
+        
+        if channel:
+            await channel.send(
+                f"✅ Voice reconnection successful. Recording resumed for session `{session_id}`."
+            )
+    
+    except Exception as e:
+        logger.error(f"Stale-key recovery failed: {e}", exc_info=True)
+        
+        # Notify the channel
+        if session_id:
+            active = bot.db.get_any_active_session()
+            if active:
+                channel_id = int(active["discord_channel_id"])
+                channel = bot.get_channel(channel_id)
+                if channel:
+                    await channel.send(
+                        f"❌ Voice reconnection failed for session `{session_id}`: {e}. "
+                        f"Use `/stop` to end the session, then `/start` to try again."
+                    )

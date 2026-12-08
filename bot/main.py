@@ -10,6 +10,7 @@ import signal
 import logging
 import asyncio
 from pathlib import Path
+from typing import Callable, Optional
 
 # Add project root to path for shared module imports
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -79,6 +80,27 @@ if not getattr(_VoiceClient, "_start_recording_patched", False):
 # these internals.  DEBUG logging gives per-packet detail; warnings/errors
 # are emitted for actual decoder/DAVE failures.
 
+# Stale-key recovery handler.  The bot registers a handler when it starts
+# recording.  When stale keys are detected (100+ decode failures), the handler
+# is called to trigger a voice reconnect and recording restart.
+# Since the bot serves one D&D group (single active session), a single global
+# handler is sufficient.
+_stale_key_handler: Optional[Callable] = None
+
+def register_stale_key_handler(handler: Callable) -> None:
+    """Register a handler to be called when stale DAVE keys are detected.
+    
+    The handler is an async function that takes no arguments and should
+    trigger a voice reconnect + recording restart for the active session.
+    """
+    global _stale_key_handler
+    _stale_key_handler = handler
+
+def unregister_stale_key_handler() -> None:
+    """Remove the stale-key handler (called when recording stops)."""
+    global _stale_key_handler
+    _stale_key_handler = None
+
 def _install_voice_receive_diagnostics() -> None:
     """Add lightweight diagnostics around py-cord's DAVE/Opus receive path."""
     try:
@@ -98,6 +120,7 @@ def _install_voice_receive_diagnostics() -> None:
     _error_last_log: dict = {}
     _ERROR_LOG_INTERVAL = 10.0  # Log at most once per 10 seconds per error type
     _STALE_KEY_THRESHOLD = 100  # After 100 failures, suspect stale keys
+    _reconnect_triggered: dict = {}  # Track which guilds already triggered reconnect
 
     # Helper to extract packet metadata for logging
     def _packet_meta(self, packet):
@@ -140,9 +163,25 @@ def _install_voice_receive_diagnostics() -> None:
                     voice_logger.error(
                         "STALE KEYS DETECTED: %d decode failures for '%s'. "
                         "Voice connection likely reconnected without refreshing DAVE/MLS keys. "
-                        "Recording will be incomplete until voice client is restarted.",
+                        "Triggering voice reconnect to refresh encryption keys...",
                         count, error_key
                     )
+                    # Trigger the stale-key recovery handler if registered
+                    if _stale_key_handler is not None:
+                        try:
+                            asyncio.run_coroutine_threadsafe(
+                                _stale_key_handler(),
+                                asyncio.get_event_loop()
+                            )
+                        except Exception as e:
+                            voice_logger.error(
+                                "Failed to trigger stale-key recovery: %s", e
+                            )
+                    else:
+                        voice_logger.warning(
+                            "No stale-key handler registered — recording will be "
+                            "incomplete until voice client is restarted manually."
+                        )
             
             raise
 

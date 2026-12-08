@@ -207,6 +207,12 @@ def setup_commands(bot: commands.Bot):
             bot._recording_futures = {}
         bot._recording_futures[interaction.guild_id] = recording_done
 
+        # Register the stale-key recovery handler so the bot can recover
+        # automatically if DAVE keys become stale after a voice reconnect.
+        from bot.main import register_stale_key_handler
+        from bot.voice import recover_from_stale_keys
+        register_stale_key_handler(lambda: recover_from_stale_keys(bot))
+
         await interaction.followup.send(
             f"Recording started! Session: `{session_id}`\n"
             f"Joined **{voice_channel.name}**. Use `/stop` when you're done.",
@@ -840,6 +846,11 @@ def make_recording_after_callback(bot, session_id, guild_id, channel_id, sink):
             # count so /stop can distinguish empty recordings from real ones.
             if not done_future.done():
                 done_future.set_result(audio_count)
+            
+            # Unregister the stale-key handler since recording has stopped.
+            # The handler will be re-registered when /start is called again.
+            from bot.main import unregister_stale_key_handler
+            unregister_stale_key_handler()
 
     def after_cb(_sink, *args) -> None:
         """Synchronous after-callback for py-cord PR #3159.

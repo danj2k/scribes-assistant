@@ -1,5 +1,59 @@
 # Scribe's Assistant — Development Log
 
+## 2026-12-08 — Fix: Automatic recovery from stale DAVE encryption keys
+
+**Symptom:** After a voice reconnect (e.g., Discord voice server hiccup),
+the bot continued recording but all audio packets failed decryption with
+`CryptoError: Decryption failed`. The diagnostic wrapper logged 790,544
+failures over ~2 hours, but took no corrective action. Audio captured
+during this period was garbage (random noise) and unusable for
+transcription.
+
+**Root cause:** py-cord PR #3159 does not refresh DAVE/MLS keys when the
+voice WebSocket reconnects. The `VoiceClient` reuses the old encryption
+keys, causing all subsequent packets to fail decryption. The diagnostic
+wrapper detected the stale keys (100+ consecutive failures) and logged a
+warning, but did not trigger a reconnect to force a fresh DAVE handshake.
+
+**Fix:** Implemented automatic stale-key recovery:
+
+1. **Handler registry** (`bot/main.py`): Added
+   `register_stale_key_handler()` and `unregister_stale_key_handler()`
+   functions. When the diagnostic wrapper detects 100+ consecutive
+   decryption failures, it triggers the registered handler via
+   `asyncio.run_coroutine_threadsafe()` to safely call async code from
+   the sync diagnostic wrapper.
+
+2. **Recovery handler** (`bot/voice.py`): Added
+   `recover_from_stale_keys()` which:
+   - Stops recording and waits for audio files to be written to disk
+   - Disconnects from the voice channel
+   - Reconnects to the same channel
+   - Waits for a fresh DAVE handshake (15s timeout)
+   - Restarts recording with a new `TimestampedWaveSink`
+   - Notifies the Discord channel about the recovery
+
+3. **Handler lifecycle** (`bot/commands.py`): The handler is registered
+   when `/start` begins recording and unregistered when recording stops
+   (in the after-callback). This ensures the handler only runs during
+   active recording sessions.
+
+**Impact:** The session continues through a voice reconnect — audio
+captured before the stale keys is preserved, and recording resumes after
+the reconnect. There is a gap in the audio (typically 2-5 seconds)
+during the reconnect, but the session does not need to be manually
+restarted. Users see a notification in the Discord channel about the
+recovery attempt.
+
+**Files modified:**
+- `bot/main.py`: Added stale-key handler registry and trigger logic
+- `bot/voice.py`: Added `recover_from_stale_keys()` handler
+- `bot/commands.py`: Added handler registration/unregistration
+- `docs/KNOWN_ISSUES.md`: Updated "Per-user audio corruption" entry with
+  automatic recovery documentation
+
+---
+
 ## 2026-11-24 — Fix: /start failing with "Could not establish a secure (DAVE) connection…"
 
 **Symptom:** `/start` always failed with "Could not establish a secure
