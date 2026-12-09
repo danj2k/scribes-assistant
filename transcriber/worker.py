@@ -205,15 +205,21 @@ class TranscriptionWorker:
                     )
                     continue
 
+                logger.info("Creating stream for chunk %d", chunk_count)
                 stream = self.recognizer.create_stream(hotwords=hotwords or None)
                 # The splitter already resampled to 16 kHz mono float32,
                 # so we pass 16000 here regardless of the source file's
                 # sample rate (recordings are captured at 48 kHz).
+                logger.info("Accepting waveform for chunk %d (%d samples, dtype=%s)", 
+                           chunk_count, len(chunk_audio), chunk_audio.dtype)
                 stream.accept_waveform(16000, chunk_audio)
+                logger.info("Decoding stream for chunk %d", chunk_count)
                 self.recognizer.decode_stream(stream)
+                logger.info("Stream decoded for chunk %d", chunk_count)
 
                 result = stream.result
                 chunk_text = result.text.strip()
+                logger.info("Chunk %d text: %r", chunk_count, chunk_text[:50] if chunk_text else "")
 
                 # Filter Whisper hallucinations: [BLANK_AUDIO] and
                 # non-speech descriptions like (growling), *Spanish*,
