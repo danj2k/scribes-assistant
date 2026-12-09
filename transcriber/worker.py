@@ -205,6 +205,18 @@ class TranscriptionWorker:
                     )
                     continue
 
+                # Recreate recognizer for each chunk to avoid sherpa-onnx
+                # segfaults. The C extension appears to corrupt state after
+                # processing the first chunk, causing crashes on subsequent
+                # create_stream() calls. Reloading the model is slower but
+                # prevents the crash.
+                logger.info("Reloading model for chunk %d", chunk_count)
+                try:
+                    self.load_model()
+                except Exception as e:
+                    logger.error("Failed to reload model for chunk %d: %s", chunk_count, e)
+                    raise
+
                 logger.info("Creating stream for chunk %d", chunk_count)
                 try:
                     stream = self.recognizer.create_stream(hotwords=hotwords or None)
