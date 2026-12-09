@@ -233,9 +233,15 @@ class TranscriptionWorker:
                     logger.error("Failed to reload model for chunk %d: %s", chunk_count, e)
                     raise
 
-                logger.info("Creating stream for chunk %d", chunk_count)
+                # Validate audio data before passing to sherpa-onnx
+                if np.any(np.isnan(chunk_audio)) or np.any(np.isinf(chunk_audio)):
+                    logger.error("Chunk %d contains NaN or Inf values, skipping", chunk_count)
+                    continue
+                
+                logger.info("Creating stream for chunk %d (hotwords=%r)", chunk_count, hotwords)
                 try:
-                    stream = self.recognizer.create_stream(hotwords=hotwords or None)
+                    # Try without hotwords first to isolate the crash
+                    stream = self.recognizer.create_stream()
                     logger.info("Stream created for chunk %d", chunk_count)
                 except Exception as e:
                     logger.error("create_stream() failed for chunk %d: %s", chunk_count, e)
