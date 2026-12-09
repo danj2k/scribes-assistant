@@ -161,17 +161,24 @@ class TranscriptionWorker:
             raise RuntimeError("Model not loaded. Call load_model() first.")
 
         try:
+            logger.info("Starting transcription for %s", audio_path)
+            
             # Detect silence boundaries and split audio at natural pauses
+            logger.info("Running silence detection...")
             silence_boundaries = find_silence_boundaries(
                 audio_path,
                 min_silence_duration=0.8,
                 silence_threshold_db=-40.0,
             )
+            logger.info("Found %d silence boundaries", len(silence_boundaries))
+            
+            logger.info("Splitting audio at silence boundaries...")
             chunks = split_at_silence(
                 audio_path,
                 silence_boundaries,
                 max_duration=25.0,
             )
+            logger.info("Audio split complete, starting chunk processing")
 
             all_text_parts: list[str] = []
             all_segments: list[TranscriptSegment] = []
@@ -179,6 +186,9 @@ class TranscriptionWorker:
 
             for chunk_start_sec, chunk_audio in chunks:
                 chunk_count += 1
+                if chunk_count == 1 or chunk_count % 10 == 0:
+                    logger.info("Processing chunk %d at %.2fs (%d samples)", 
+                              chunk_count, chunk_start_sec, len(chunk_audio))
                 # RMS-based silence filtering: skip chunks below -46 dB.
                 # This aligns with the silence detection threshold (-40 dB)
                 # to prevent Whisper from hallucinating on low-energy noise
@@ -227,7 +237,7 @@ class TranscriptionWorker:
             text = " ".join(all_text_parts)
             segments = all_segments
 
-            logger.debug(
+            logger.info(
                 "Transcribed %s: %d chars, %d segments (%d chunks, %d silence boundaries)",
                 audio_path, len(text), len(segments), chunk_count, len(silence_boundaries),
             )
