@@ -130,15 +130,31 @@ class TranscriptionWorker:
             # standard Whisper ONNX model. Without this, segment_timestamps is
             # empty and _build_segments() returns an empty list, causing the
             # transcript builder to fall back to untimestamped per-speaker blocks.
-            self.recognizer = sherpa_onnx.OfflineRecognizer.from_whisper(
-                encoder=os.path.join(self.model_path, f"{size}-encoder.onnx"),
-                decoder=os.path.join(self.model_path, f"{size}-decoder.onnx"),
-                tokens=os.path.join(self.model_path, f"{size}-tokens.txt"),
-                num_threads=self.num_threads,
-                decoding_method="greedy_search",
-                enable_segment_timestamps=True,
-            )
-            logger.info("Loaded sherpa-onnx Whisper model from %s", self.model_path)
+            # This parameter was added in sherpa-onnx 1.11+, so we try with it first
+            # and fall back without it for older versions.
+            try:
+                self.recognizer = sherpa_onnx.OfflineRecognizer.from_whisper(
+                    encoder=os.path.join(self.model_path, f"{size}-encoder.onnx"),
+                    decoder=os.path.join(self.model_path, f"{size}-decoder.onnx"),
+                    tokens=os.path.join(self.model_path, f"{size}-tokens.txt"),
+                    num_threads=self.num_threads,
+                    decoding_method="greedy_search",
+                    enable_segment_timestamps=True,
+                )
+                logger.info("Loaded sherpa-onnx Whisper model from %s (with timestamps)", self.model_path)
+            except TypeError as e:
+                if "enable_segment_timestamps" in str(e):
+                    # Older sherpa-onnx version doesn't support this parameter
+                    self.recognizer = sherpa_onnx.OfflineRecognizer.from_whisper(
+                        encoder=os.path.join(self.model_path, f"{size}-encoder.onnx"),
+                        decoder=os.path.join(self.model_path, f"{size}-decoder.onnx"),
+                        tokens=os.path.join(self.model_path, f"{size}-tokens.txt"),
+                        num_threads=self.num_threads,
+                        decoding_method="greedy_search",
+                    )
+                    logger.info("Loaded sherpa-onnx Whisper model from %s (without timestamps - older version)", self.model_path)
+                else:
+                    raise
 
         except Exception as e:
             logger.error("Failed to load model: %s", e)
