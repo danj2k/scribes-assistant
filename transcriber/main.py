@@ -226,6 +226,11 @@ def run_worker(config_path: str | None = None):
             logger.info(f"Transcribing file {file_id} for session {session_id}")
             db.update_file_status(file_id, "transcribing")
 
+            # Update heartbeat before transcription starts so we know the
+            # worker picked up the file. Combined with the post-transcription
+            # heartbeat below, this lets us detect hangs during transcription.
+            _heartbeat_file.write_text(str(time.time()))
+
             # Run transcription
             try:
                 result = worker.transcribe(filepath, hotwords=hotwords)
@@ -293,8 +298,9 @@ def run_worker(config_path: str | None = None):
             time.sleep(config.poll_interval)
 
         # Update heartbeat after each poll cycle so the health check
-        # knows the worker is alive.  Placed here (outside the inner
-        # try/except) so it fires whether or not a file was processed.
+        # knows the worker is alive. This is the "after" heartbeat,
+        # complementing the "before" heartbeat at line 230. Together
+        # they let us detect hangs during transcription.
         _heartbeat_file.write_text(str(time.time()))
 
     if _shutdown_requested:
