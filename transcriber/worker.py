@@ -234,7 +234,7 @@ class TranscriptionWorker:
                     raise
 
                 # Validate audio data before passing to sherpa-onnx
-                if np.any(np.isnan(chunk_audio)) or np.any(np.isinf(chunk_audio)):
+                if np is not None and (np.any(np.isnan(chunk_audio)) or np.any(np.isinf(chunk_audio))):
                     logger.error("Chunk %d contains NaN or Inf values, skipping", chunk_count)
                     continue
                 
