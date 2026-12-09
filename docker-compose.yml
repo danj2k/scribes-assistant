@@ -49,7 +49,6 @@ services:
       resources:
         limits:
           memory: 8G
-          cpus: "2"
         reservations:
           memory: 4G
 
