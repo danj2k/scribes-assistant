@@ -329,6 +329,22 @@ class Database:
             )
             return [dict(r) for r in cur.fetchall()]
 
+    def reset_stuck_transcribing_files(self) -> int:
+        """Reset any files stuck in 'transcribing' status back to 'queued'.
+
+        Called at transcriber startup to recover from crashes or hangs.
+        If a file is in 'transcribing' state when the transcriber starts,
+        it means the previous instance crashed or hung during transcription.
+        Resetting to 'queued' allows the new instance to retry.
+
+        Returns the number of files reset.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE audio_files SET status = 'queued' WHERE status = 'transcribing'"
+            )
+            return cur.rowcount
+
     def update_file_status(self, file_id: int, status: str):
         with self._cursor() as cur:
             cur.execute("UPDATE audio_files SET status = ? WHERE id = ?", (status, file_id))

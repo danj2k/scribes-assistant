@@ -192,6 +192,16 @@ def run_worker(config_path: str | None = None):
     # (Ctrl-C) is still caught via KeyboardInterrupt below.
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
+    # Reset any files stuck in 'transcribing' status from a previous
+    # crashed or hung instance. When the transcriber starts, any files
+    # in 'transcribing' state are orphaned and should be retried.
+    reset_count = db.reset_stuck_transcribing_files()
+    if reset_count > 0:
+        logger.info(
+            "Reset %d file(s) stuck in 'transcribing' status back to 'queued'",
+            reset_count,
+        )
+
     # Write an initial heartbeat so the container reports healthy as
     # soon as the model is loaded and the worker is ready to poll.
     # Without this, the health check would see no heartbeat file and
