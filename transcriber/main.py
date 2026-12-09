@@ -203,6 +203,12 @@ def run_worker(config_path: str | None = None):
 
     while not _shutdown_requested:
         try:
+            # Update heartbeat at the start of each poll cycle so the
+            # healthcheck knows the worker is alive even when idle.
+            # Without this, the heartbeat goes stale during periods with
+            # no queued files, and the container is marked unhealthy.
+            _heartbeat_file.write_text(str(time.time()))
+
             # Safety net: clean up sessions stuck in QUEUED with no audio
             # files (e.g. empty recording where the callback's fail_session
             # call was missed, or all audio files were lost). Without this,
