@@ -268,3 +268,83 @@ chunk (~5 MB) regardless of file length.
 **Impact**: The transcriber can handle arbitrarily long recordings
 without memory pressure. The 28-second chunk size matches the existing
 Whisper chunking window, so no additional splitting logic is needed.
+
+---
+
+## 14. sherpa-onnx Version Pinning (2026-12-09)
+
+**Decision**: Pin sherpa-onnx to version 1.13.8 in requirements.txt.
+
+**Context**: The transcriber crashed with a segfault when processing
+large audio files (~951MB, ~2.75 hours). The crash occurred in the
+sherpa-onnx C extension during `create_stream()` for chunk 2. Initial
+investigation suspected memory, CPU limits, or disk space, but the
+actual root cause was passing the `hotwords` parameter to
+`create_stream()` — sherpa-onnx 1.13.8 does not support hotwords in
+`create_stream()` for Whisper models, only in `accept_waveform()`.
+Passing any non-None string (including `""`) caused a segfault in the C
+extension, not a Python exception.
+
+**Version Compatibility**:
+- 1.10.46: Lacks `enable_segment_timestamps` parameter. The code
+  includes a fallback that catches the TypeError and loads without
+  timestamps.
+- 1.13.8: Supports `enable_segment_timestamps`. This is the pinned
+  version.
+- 2.0.x+: Has segfault bugs in the C extension. Avoid.
+
+**Impact**: Pinning to 1.13.8 ensures stable transcription with
+timestamp support. Future version upgrades must be tested carefully,
+especially for API changes to `create_stream()` and `accept_waveform()`.
+
+---
+
+## 15. Transcriber Resource Limits (2026-12-09)
+
+**Decision**: Set transcriber memory limit to 8GB (reservation 4GB) and
+remove CPU limit.
+
+**Context**: The transcriber container had a 4GB memory limit and 2-CPU
+limit. Processing large audio files (~951MB WAV, ~2.75 hours) with
+sherpa-onnx required more memory. The CPU limit caused sherpa-onnx
+thread count mismatch warnings because `num_threads=0` means "use all
+available cores", but the CPU limit restricted visibility.
+
+**Design**:
+- Memory limit: 8GB (line 51 in docker-compose.yml). This provides
+  sufficient headroom for large audio files and sherpa-onnx's internal
+  buffers.
+- Memory reservation: 4GB (line 53). Guarantees minimum resources.
+- CPU limit: Removed. sherpa-onnx can now use all available cores
+  without thread count warnings.
+
+**Impact**: The transcriber can process large audio files without
+memory pressure or CPU throttling. The 8GB limit is conservative —
+actual usage is typically 2-4GB for most sessions.
+
+---
+
+## 16. Transcriber Heartbeat Placement (2026-12-09)
+
+**Decision**: Update the heartbeat at three points: start of poll
+cycle, before transcription, and after transcription.
+
+**Context**: The heartbeat was only updated after transcription
+completed. If transcription hung or crashed, the heartbeat went stale
+and the container was marked unhealthy, triggering a restart. During
+idle polling (no queued files), the heartbeat wasn't updated at all,
+causing the container to be marked unhealthy after the healthcheck
+interval.
+
+**Design**:
+- Start of each poll cycle (line 220 in main.py): Confirms the worker
+  is alive even when idle.
+- Before transcription starts (line 248 in main.py): Confirms the
+  worker picked up a file and is about to begin processing.
+- After transcription completes (line 320 in main.py): Confirms the
+  worker finished processing.
+
+**Impact**: Hangs during transcription are now detected within the
+healthcheck interval (5 minutes). Idle periods no longer cause false
+unhealthy states. The three-point heartbeat provides granular visibility
+into where the worker is in its cycle.

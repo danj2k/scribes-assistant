@@ -249,13 +249,43 @@ The transcriber's Docker health check follows the same heartbeat pattern as the 
 
 1. **Before model load** — an initial heartbeat written immediately after config/lexicon setup, before the (potentially slow) model download and load begins. This ensures the container reports healthy during startup even if model loading takes several minutes.
 2. **After model load** — a second heartbeat written after the model is loaded, confirming the model loaded successfully and the process is ready to work.
-3. **After each poll cycle** — updated at the end of each iteration of the main loop (after the try/except block, before the loop repeats), confirming the process is actively polling.
+3. **Start of each poll cycle** (line 220 in main.py) — updated at the beginning of each iteration of the main loop, confirming the process is actively polling even when idle.
+4. **Before transcription starts** (line 248 in main.py) — updated immediately after picking up a file, confirming the worker is about to begin processing.
+5. **After transcription completes** (line 320 in main.py) — updated at the end of each iteration, after the try/except block.
 
-`transcriber/healthcheck.py` reads the file's modification time and declares unhealthy if older than 300 seconds (5 minutes). This threshold is larger than the bot's (90s) because a single transcription can take several minutes for long recordings — the transcriber doesn't update the heartbeat during transcription, only between poll cycles. 5 minutes gives enough headroom for a long file while still catching a genuinely stuck or crashed process.
+The heartbeat is updated **before** transcription (not just after) so that hangs during transcription are detected. Without this, a crash mid-transcription would leave the heartbeat stale, and the container would be marked unhealthy after the healthcheck interval.
+
+`transcriber/healthcheck.py` reads the file's modification time and declares unhealthy if older than 300 seconds (5 minutes). This threshold is larger than the bot's (90s) because a single transcription can take several minutes for long recordings. 5 minutes gives enough headroom for a long file while still catching a genuinely stuck or crashed process.
 
 The `start_period` is set to 120 seconds in both the Dockerfile (`HEALTHCHECK ... start-period=120s`) and docker-compose.yml (`start_period: 120s`). This is necessary because the transcriber must download and load the Whisper model on first start, which can take over a minute. Without this grace period, the health check would declare the container unhealthy before the model finished loading.
 
 The trivial `python -c "import sys; sys.exit(0)"` check was replaced with this meaningful check because a crashed transcriber process would still pass the import test.
+
+### Transcriber Startup Cleanup
+
+On startup, the transcriber resets any files stuck in "transcribing" status back to "queued" (line 198 in main.py, calling `db.reset_stuck_transcribing_files()`). This handles the case where a previous instance crashed mid-transcription — without this cleanup, orphaned files would never be retried because the worker only looks for "queued" files in `db.get_next_queued_file()`.
+
+### sherpa-onnx Version Pinning and API Constraints
+
+**Pinned version:** sherpa-onnx==1.13.8 (requirements.txt line 5)
+
+**Version compatibility:**
+- 1.10.46: Lacks `enable_segment_timestamps` parameter. The code includes a fallback (lines 135-157 in worker.py) that catches the TypeError and loads without timestamps.
+- 1.13.8: Supports `enable_segment_timestamps`. This is the pinned version.
+- 2.0.x+: Has segfault bugs in the C extension. Avoid.
+
+**Hotwords API:**
+- `create_stream()` does NOT support the `hotwords` parameter for Whisper models. Passing any non-None string (including `""`) causes a segfault in the C extension — not a Python exception. The C++ code prints "Only transducer models support contextual biasing" and then dies.
+- `accept_waveform()` supports hotwords. This is where they must be passed.
+- The code passes hotwords via `accept_waveform(16000, chunk_audio, hotwords=hotwords)` (line 233 in worker.py).
+
+**Resource limits:**
+- Memory: 8GB limit, 4GB reservation (docker-compose.yml lines 51-53). 4GB was insufficient for large audio files (~951MB WAV, ~2.75 hours).
+- CPU: No limit. sherpa-onnx's `num_threads=0` means "use all available cores". A CPU limit caused thread count mismatch warnings.
+
+### Audio Validation
+
+Before passing audio to sherpa-onnx, the code validates for NaN and Inf values (lines 225-227 in worker.py). Corrupted audio data (e.g. from DAVE/Opus decoder failures) can contain NaN/Inf, which would cause sherpa-onnx to crash or produce garbage output. Invalid chunks are skipped with an error log.
 
 ### Transcriber Dockerfile mkdir Paths
 

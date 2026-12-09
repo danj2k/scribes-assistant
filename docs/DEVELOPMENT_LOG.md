@@ -1806,3 +1806,100 @@ Existing tests pass. The fix ensures that:
 ### Why the 2026-09-10 Fix Failed
 
 The 2026-09-10 fix correctly identified that the file pointer was at EOF, but incorrectly assumed that `format_audio()` would seek and read from the temp file on disk. In reality, `format_audio()` operates on `audio_data.file` (in-memory BytesIO), which is separate from the temp files on disk. The fix should have read from the temp files on disk directly, which is what this 2026-09-16 fix does.
+
+## 2026-12-09 — Fix: Transcriber crash loop on large audio files
+
+### Problem
+
+The transcriber service entered a crash-restart loop when processing large audio files (~951MB, ~2.75 hours each). Files remained stuck in "transcribing" status, and no transcripts were delivered for the session. The container exited with code 255 (not OOM-killed) every few seconds.
+
+### Root Cause Analysis
+
+The investigation revealed multiple compounding issues:
+
+1. **Heartbeat only updated after transcription** — The heartbeat file was only written after transcription completed (line 298), not before. If transcription hung or crashed, the heartbeat went stale and the container was marked unhealthy, triggering a restart.
+
+2. **No idle heartbeat** — When the worker was polling for files with no queued work, the heartbeat wasn't updated at all. After the health check interval, the container was marked unhealthy even though the worker was functioning normally.
+
+3. **Files stuck in "transcribing" status** — When the container crashed mid-transcription, the file's status remained "transcribing" in the database. On restart, the worker would skip it because it only looked for "queued" files.
+
+4. **Insufficient memory limit** — The container had a 4GB memory limit, which was too low for sherpa-onnx processing large audio files with multiple chunks.
+
+5. **CPU limit conflict** — A 2-CPU limit caused sherpa-onnx thread count mismatch warnings. sherpa-onnx's `num_threads=0` means "use all available cores", but the CPU limit restricted visibility.
+
+6. **Disk space exhaustion** — The root LVM partition was only 57GB of 116GB allocated, leaving only 2.5GB free. Docker and sherpa-onnx operations failed with "No space left on device".
+
+7. **sherpa-onnx segfault on create_stream()** — After processing chunk 1, calling `create_stream()` on the same recognizer instance for chunk 2 caused a segfault in the C extension. The root cause was passing the `hotwords` parameter to `create_stream()` — sherpa-onnx 1.13.8 doesn't support hotwords in `create_stream()`, only in `accept_waveform()`.
+
+### Fixes Applied
+
+**Heartbeat improvements** (commits c49c19a, 3c89dbf):
+- Added heartbeat update before transcription starts (line 248)
+- Added heartbeat update at the start of each poll cycle (line 220)
+- Now the heartbeat is updated three times per cycle: start of poll, before transcription, after transcription
+
+**Startup cleanup** (commit ead2a5b):
+- Added `db.reset_stuck_transcribing_files()` call at startup (line 198)
+- Resets any files stuck in "transcribing" status from a previous crashed instance back to "queued"
+- Prevents orphaned files from being skipped on restart
+
+**Resource limits** (commits f7acc23, bf23f4f):
+- Increased memory limit from 4GB to 8GB (line 51 in docker-compose.yml)
+- Removed CPU limit entirely — sherpa-onnx can now use all available cores
+- Memory reservation remains at 4GB to guarantee minimum resources
+
+**Disk space** (manual LVM expansion):
+- Extended root LVM partition from 57GB to full 116GB using `lvextend` and `resize2fs`
+- Resolved "No space left on device" errors
+
+**sherpa-onnx version pinning** (commits bcc4663, 52ce4d9, 6a69c22):
+- Pinned sherpa-onnx to version 1.13.8 in requirements.txt (line 5)
+- Version 1.10.46 lacked `enable_segment_timestamps` parameter
+- Versions 2.0.x had segfault bugs in the C extension
+- Added fallback for older versions that don't support `enable_segment_timestamps` (lines 135-157 in worker.py)
+
+**Hotwords parameter fix** (commit f56be73):
+- Removed `hotwords` parameter from `create_stream()` call (line 229 in worker.py)
+- sherpa-onnx 1.13.8 doesn't support hotwords in `create_stream()` — they must be passed to `accept_waveform()` instead
+- This was the actual root cause of the segfault on chunk 2
+
+**Audio validation** (commit ce96888):
+- Added NaN/Inf validation before passing audio to sherpa-onnx (lines 225-227 in worker.py)
+- Prevents crashes from corrupted audio data
+
+**Model reload workaround removed** (commit d34b49a):
+- Initially added model reload before each chunk as a workaround for the segfault
+- After fixing the hotwords parameter, the reload was no longer necessary
+- Removed the inefficient reload — saves ~40-60 minutes per 2.75-hour recording
+
+### Files Changed
+
+- `transcriber/worker.py` — Heartbeat updates, audio validation, hotwords fix, removed model reload
+- `transcriber/main.py` — Startup cleanup for stuck files, heartbeat at poll start
+- `transcriber/requirements.txt` — Pinned sherpa-onnx to 1.13.8
+- `docker-compose.yml` — Increased memory to 8GB, removed CPU limit
+
+### Lessons Learned
+
+1. **Heartbeat placement matters** — A heartbeat only at the end of a long operation is useless for detecting hangs. Update at the start, during, and after.
+
+2. **Database state cleanup on startup** — Always check for and reset orphaned "in-progress" records when a service restarts. Otherwise, crashed operations are never retried.
+
+3. **sherpa-onnx API quirks** — The `hotwords` parameter is supported in `accept_waveform()` but not in `create_stream()` for version 1.13.8. Passing it to `create_stream()` causes a segfault, not a Python exception.
+
+4. **Version pinning is critical** — sherpa-onnx has breaking changes and bugs across versions. Pin to a known-good version (1.13.8) and test upgrades carefully.
+
+5. **Resource limits need headroom** — 4GB was too tight for sherpa-onnx with large audio files. 8GB provides sufficient headroom. CPU limits should be avoided when the library expects to use all cores.
+
+6. **Disk space monitoring** — LVM partitions can be under-allocated. Always verify `df -h` shows the expected size after provisioning.
+
+### Verification
+
+After deploying the fixes, the transcriber successfully processed file 79 (951MB, ~2.75 hours) without crashes. Logs showed:
+- 1221 silence boundaries detected
+- ~1200 chunks processed
+- Each chunk took ~2-3 seconds to transcribe
+- No segfaults or crashes
+- Hotwords applied correctly: 'Danjay/Drakvad/Glenstroll/Kayliss/Krav/Lathander/Murphy/Orvan/Roll20/Toni/Xeramon/prestidigitation'
+
+The session completed successfully, and the transcript was delivered.
