@@ -206,16 +206,30 @@ class TranscriptionWorker:
                     continue
 
                 logger.info("Creating stream for chunk %d", chunk_count)
-                stream = self.recognizer.create_stream(hotwords=hotwords or None)
+                try:
+                    stream = self.recognizer.create_stream(hotwords=hotwords or None)
+                    logger.info("Stream created for chunk %d", chunk_count)
+                except Exception as e:
+                    logger.error("create_stream() failed for chunk %d: %s", chunk_count, e)
+                    raise
                 # The splitter already resampled to 16 kHz mono float32,
                 # so we pass 16000 here regardless of the source file's
                 # sample rate (recordings are captured at 48 kHz).
                 logger.info("Accepting waveform for chunk %d (%d samples, dtype=%s)", 
                            chunk_count, len(chunk_audio), chunk_audio.dtype)
-                stream.accept_waveform(16000, chunk_audio)
+                try:
+                    stream.accept_waveform(16000, chunk_audio)
+                    logger.info("Waveform accepted for chunk %d", chunk_count)
+                except Exception as e:
+                    logger.error("accept_waveform() failed for chunk %d: %s", chunk_count, e)
+                    raise
                 logger.info("Decoding stream for chunk %d", chunk_count)
-                self.recognizer.decode_stream(stream)
-                logger.info("Stream decoded for chunk %d", chunk_count)
+                try:
+                    self.recognizer.decode_stream(stream)
+                    logger.info("Stream decoded for chunk %d", chunk_count)
+                except Exception as e:
+                    logger.error("decode_stream() failed for chunk %d: %s", chunk_count, e)
+                    raise
 
                 result = stream.result
                 chunk_text = result.text.strip()
